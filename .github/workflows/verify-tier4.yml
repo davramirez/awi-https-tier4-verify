@@ -1,0 +1,163 @@
+name: Independent Tier-4 Black-Box Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  verify-tier4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout frozen Tier-4 bundle
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify seal and run 4 offline black-box proofs
+        run: |
+          set -euo pipefail
+
+          EXPECTED_BUNDLE_SHA="3ff8f8036faaadcb943945e59bd13b3538ec925a0fb81377d19b435842ffda6e"
+          EXPECTED_MANIFEST_SHA="6a6a38646815330082ea4c2f76c4171037a4299dc22e8bbc60789cd7d409527a"
+          BUNDLE="AWI_HTTPS_TIER4_BLACKBOX_BUNDLE_20261211.tar.gz"
+          PACKET_DIR="AWI_HTTPS_LAYER_A_BLACKBOX_PACKET_20261211"
+          SIG="9d34ee75fd9b3fcdb228e0719d90887ec7a6fd2ea03c68cfb6cf908d30f583265b9151051b92f0f84739d7ceaf472d29ace0a668c2ebca6bf5f20e4508485c07"
+
+          echo "=== 1. Check the Seal ==="
+          sha256sum -c "${BUNDLE}.sha256"
+          ACTUAL_BUNDLE_SHA="$(sha256sum "${BUNDLE}" | awk '{print $1}')"
+          test "${ACTUAL_BUNDLE_SHA}" = "${EXPECTED_BUNDLE_SHA}"
+
+          WORK_DIR="$(mktemp -d)"
+          VENV_DIR="${WORK_DIR}/venv"
+          BAD_JSON="${WORK_DIR}/awi_t4_bad.json"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          tar -xzf "${BUNDLE}" -C "${WORK_DIR}"
+          cd "${WORK_DIR}/${PACKET_DIR}"
+
+          MANIFEST_STATUS="NOT_FOUND_AT_ROOT"
+          if [ -f "SHA256_MANIFEST.json" ]; then
+            ACTUAL_MANIFEST_SHA="$(sha256sum SHA256_MANIFEST.json | awk '{print $1}')"
+            test "${ACTUAL_MANIFEST_SHA}" = "${EXPECTED_MANIFEST_SHA}"
+            MANIFEST_STATUS="MATCH"
+          fi
+          echo "MANIFEST_STATUS=${MANIFEST_STATUS}" >> "${GITHUB_ENV}"
+
+          python3 -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/pip" install -q cryptography==44.0.0
+
+          run_proof() {
+            local label="$1"
+            local expected_rc="$2"
+            local expected_verified="$3"
+            shift 3
+            local out rc=0
+            out="$("${VENV_DIR}/bin/python" blackbox/awi_standalone_offline_verifier.py verify-sig --pubkey-pem blackbox/AWS_KMS_ED25519_SPKI.pem "$@" 2>&1)" || rc=$?
+            echo "--- ${label} (EXIT=${rc}, expected=${expected_rc}) ---"
+            echo "${out}"
+            test "${rc}" -eq "${expected_rc}"
+            printf '%s' "${out}" | grep -Eq "\"verified\"[[:space:]]*:[[:space:]]*${expected_verified}"
+          }
+
+          run_proof "1. Valid Permit (awi_permit_v1)" 0 true \
+            --namespace awi_permit_v1 \
+            --payload-json evidence/TIER2B_LIVE_PERMIT_PAYLOAD.json \
+            --sig-hex "${SIG}"
+
+          run_proof "2. Wrong Namespace Replay (awi_witness_v1)" 2 false \
+            --namespace awi_witness_v1 \
+            --payload-json evidence/TIER2B_LIVE_PERMIT_PAYLOAD.json \
+            --sig-hex "${SIG}"
+
+          run_proof "3. Mutated Signature" 2 false \
+            --namespace awi_permit_v1 \
+            --payload-json evidence/TIER2B_LIVE_PERMIT_PAYLOAD.json \
+            --sig-hex "0${SIG#?}"
+
+          sed 's/perm-tier2b-20261210-001/perm-tampered/' evidence/TIER2B_LIVE_PERMIT_PAYLOAD.json > "${BAD_JSON}"
+          test -s "${BAD_JSON}"
+          ! cmp -s evidence/TIER2B_LIVE_PERMIT_PAYLOAD.json "${BAD_JSON}"
+
+          run_proof "4. Mutated Payload" 2 false \
+            --namespace awi_permit_v1 \
+            --payload-json "${BAD_JSON}" \
+            --sig-hex "${SIG}"
+
+          echo "All 4 offline black-box proofs matched expected results."
+
+      - name: Write deterministic verification receipt
+        env:
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+          run_url = f"{os.environ['SERVER_URL']}/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}"
+          receipt = {
+              "bundle": "AWI_HTTPS_TIER4_BLACKBOX_BUNDLE_20261211.tar.gz",
+              "bundle_sha256": "3ff8f8036faaadcb943945e59bd13b3538ec925a0fb81377d19b435842ffda6e",
+              "manifest_sha256": "6a6a38646815330082ea4c2f76c4171037a4299dc22e8bbc60789cd7d409527a",
+              "manifest_status": os.environ.get("MANIFEST_STATUS", "UNKNOWN"),
+              "proofs": "4/4 PASS (valid=0, wrong_ns=2, mutated_sig=2, mutated_payload=2)",
+              "verdict": "SUPPORTED",
+              "verifier_actor": os.environ["ACTOR"],
+              "verifier_repo": os.environ["REPO"],
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "run_url": run_url,
+              "verified_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open("tier4-verification-receipt.json", "w", encoding="utf-8") as f:
+              json.dump(receipt, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Upload receipt JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier4-verification-receipt
+          path: tier4-verification-receipt.json
+          retention-days: 90
+
+      - name: Sign receipt with Sigstore (GitHub Artifact Attestation)
+        uses: actions/attest@v4
+        with:
+          subject-path: tier4-verification-receipt.json
+
+      - name: Publish verification summary
+        env:
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          run_url = f"{os.environ['SERVER_URL']}/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}"
+          issue_url = "https://github.com/davramirez/awi-https-tier4-verify/issues/new/choose"
+          summary = "\n".join([
+              "### Tier-4 Black-Box Verification Passed & Sigstore-Attested",
+              "- **Verdict:** `SUPPORTED` (4/4 proofs matched expected exit codes)",
+              "- **Bundle SHA-256:** `3ff8f8036faaadcb943945e59bd13b3538ec925a0fb81377d19b435842ffda6e`",
+              f"- **Manifest Status:** `{os.environ.get('MANIFEST_STATUS', 'UNKNOWN')}`",
+              f"- **Verifier:** `@{os.environ['ACTOR']}`",
+              f"- **Attested Run:** {run_url}",
+              f"- **Verify attestation:** `gh attestation verify tier4-verification-receipt.json -R {os.environ['REPO']}`",
+              f"- **Log receipt in public ledger:** [Submit Verification Issue]({issue_url})",
+              "",
+              "Release posture remains **HOLD** pending external Tier-4 blind TEVV.",
+          ]) + "\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
+          PY
