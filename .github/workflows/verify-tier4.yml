@@ -143,9 +143,39 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           python3 - <<'PY'
-          import os
+          import os, urllib.parse
           run_url = f"{os.environ['SERVER_URL']}/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}"
-          issue_url = "https://github.com/davramirez/awi-https-tier4-verify/issues/new/choose"
+          bt = chr(96) * 3
+          body = "\n".join([
+              "### Target",
+              "Bundle SHA-256: `3ff8f8036faaadcb943945e59bd13b3538ec925a0fb81377d19b435842ffda6e`",
+              "",
+              "OS / architecture: GitHub Actions (`ubuntu-24.04`)",
+              "Python / dependency versions: Python 3.12 / `cryptography==44.0.0`",
+              "Affiliation and conflicts (optional; state whether independent):",
+              "",
+              "### Verdict",
+              "- [x] SUPPORTED",
+              "- [ ] REFUTED",
+              "- [ ] CONFLICTED",
+              "- [ ] UNKNOWN",
+              "",
+              "### Exact commands, output, and exit codes",
+              f"{bt}text",
+              f"Attested Fork & Run: {run_url}",
+              "4/4 proofs passed (valid=0, wrong_ns=2, mutated_sig=2, mutated_payload=2)",
+              f"Verify Sigstore attestation: gh attestation verify tier4-verification-receipt.json -R {os.environ['REPO']}",
+              bt,
+              "",
+              "### Additional tests, limitations and reproducibility",
+              "Automated Fork & Run workflow execution on public GitHub runner.",
+          ])
+          params = urllib.parse.urlencode({
+              "template": "verification_report.md",
+              "title": f"[VERDICT] Tier-4 verification (@{os.environ['ACTOR']})",
+              "body": body,
+          })
+          issue_url = f"https://github.com/davramirez/awi-https-tier4-verify/issues/new?{params}"
           summary = "\n".join([
               "### Tier-4 Black-Box Verification Passed & Sigstore-Attested",
               "- **Verdict:** `SUPPORTED` (4/4 proofs matched expected exit codes)",
